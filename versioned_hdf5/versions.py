@@ -5,7 +5,9 @@ import datetime
 import posixpath
 from collections import defaultdict
 from collections.abc import Mapping
+from typing import ClassVar
 from uuid import uuid4
+from weakref import WeakSet
 
 import numpy as np
 from h5py import Dataset, Group
@@ -62,6 +64,7 @@ def create_version_group(f, version_name, prev_version=None):
     # get_version_by_timestamp before the version is committed.
     ts = datetime.datetime.now(datetime.timezone.utc)
     group.attrs["timestamp"] = ts.strftime(TIMESTAMP_FMT)
+    TimestampIndex.invalidate(versions)
 
     # Copy everything over from the previous version
     prev_group = versions[prev_version]
@@ -224,6 +227,7 @@ def commit_version(
             "timestamp must be either a datetime.datetime or numpy.datetime64 object"
         )
     version_group.attrs["timestamp"] = timestamp.strftime(TIMESTAMP_FMT)
+    TimestampIndex.invalidate(versions)
 
 
 def delete_version(f, version_name, new_current=None):
@@ -241,6 +245,7 @@ def delete_version(f, version_name, new_current=None):
 
     del versions[version_name]
     versions.attrs["current_version"] = new_current
+    TimestampIndex.invalidate(versions)
 
 
 def get_nth_previous_version(f, version_name, n):
@@ -294,7 +299,18 @@ class TimestampIndex:
 
     Building the index reads the timestamp of every version once; each lookup
     then takes O(log n) time instead of reading all n timestamps again.
+
+    The index is a snapshot of the versions group. Creating, committing or deleting
+    a version marks every index of that file as :attr:`stale`, whichever wrapper or
+    file handle it was built through; a stale index must be rebuilt before it is
+    used again.
     """
+
+    #: The indexes in use, for :meth:`invalidate` to find them
+    _live: ClassVar[WeakSet[TimestampIndex]] = WeakSet()
+
+    #: True if a version was created, committed or deleted after the index was built
+    stale: bool
 
     def __init__(self, f):
         versions = f["_version_data/versions"]
@@ -311,6 +327,22 @@ class TimestampIndex:
         )
         self._timestamps = [ts for ts, _, _ in entries]
         self._versions = [version for _, _, version in entries]
+        self._group_hash = hash(versions.id)
+        self.stale = False
+        TimestampIndex._live.add(self)
+
+    @classmethod
+    def invalidate(cls, versions: Group) -> None:
+        """Mark all the indexes of the given versions group as stale.
+
+        h5py hashes HDF5 objects by file number and object number, which all the
+        handles to a file share. So this reaches the indexes built through any
+        VersionedHDF5File wrapper and any h5py.File handle of the same file.
+        """
+        group_hash = hash(versions.id)
+        for index in list(cls._live):
+            if index._group_hash == group_hash:
+                index.stale = True
 
     def lookup(self, timestamp, exact=False):
         """Return the name of the version with the given timestamp or, unless

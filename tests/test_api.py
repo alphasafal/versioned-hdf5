@@ -5,7 +5,7 @@ import logging
 import os
 import pathlib
 import shutil
-from contextlib import closing
+from contextlib import closing, nullcontext
 
 import h5py
 import numpy as np
@@ -1146,6 +1146,65 @@ def test_timestamp_index_invalidated(vfile):
     delete_versions(vfile, ["v2"])
     assert vfile[t0 + 2 * hour] == vfile["v1"]
     assert vfile[t0 + 4 * hour] == vfile["v3"]
+
+
+@pytest.mark.parametrize("own_handle", [False, True])
+def test_timestamp_index_invalidated_by_other_wrapper(vfile, own_handle):
+    """Versions committed or deleted through another wrapper of the same file, with or
+    without a file handle of its own, must be seen by an index built before them.
+    """
+    t0 = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    hour = datetime.timedelta(hours=1)
+    with vfile.stage_version("v1", timestamp=t0) as group:
+        group["x"] = np.arange(3)
+    with vfile.stage_version("v3", timestamp=t0 + 3 * hour) as group:
+        group["x"][0] = 3
+    assert vfile[t0 + 2 * hour] == vfile["v1"]  # Build the index
+
+    with h5py.File(vfile.f.filename, "r+") if own_handle else nullcontext(vfile.f) as f:
+        other = VersionedHDF5File(f)
+        with other.stage_version("v2", prev_version="v1", timestamp=t0 + hour) as group:
+            group["x"][0] = 2
+        # Not t0 + 2 * hour: the result of that lookup is cached, as before
+        assert vfile[t0 + 1.5 * hour] == vfile["v2"]
+
+        del other["v2"]
+        assert vfile[t0 + 1.75 * hour] == vfile["v1"]
+
+
+def test_timestamp_index_staged_version(vfile):
+    """A version that is being staged must be seen by an index built before it, and
+    no longer when it is rolled back or committed with another timestamp.
+    """
+    other = VersionedHDF5File(vfile.f)
+    t0 = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    day = datetime.timedelta(days=1)
+    with vfile.stage_version("v1", timestamp=t0) as group:
+        group["x"] = np.arange(3)
+    # Build both indexes
+    assert vfile[t0 + day] == vfile["v1"]
+    assert other[t0 + day] == other["v1"]
+
+    # Until it is committed, a version has the time of its creation as its timestamp
+    later = datetime.datetime.now(datetime.timezone.utc) + day
+    try:
+        with vfile.stage_version("v2"):
+            for vf in (vfile, other):
+                with pytest.raises(ValueError, match="before they are committed"):
+                    vf[later]
+            raise RuntimeError
+    except RuntimeError:
+        pass
+    # v2 was rolled back
+    assert vfile[later + day] == vfile["v1"]
+    assert other[later + day] == other["v1"]
+
+    with vfile.stage_version("v0", prev_version="", timestamp=t0 - day) as group:
+        with pytest.raises(ValueError, match="before they are committed"):
+            other[later + 2 * day]
+        group["x"] = np.arange(3)
+    assert other[later + 3 * day] == other["v1"]
+    assert other[t0 - day] == other["v0"]
 
 
 def test_timestamp_datetime64_nat(vfile):

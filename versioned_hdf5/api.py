@@ -233,10 +233,10 @@ class VersionedHDF5File:
         return self._committed_version_group(version)
 
     def get_version_by_timestamp(self, timestamp, exact=False):
-        # Kept in _version_cache so that it is invalidated together with it,
-        # whenever versions are committed, deleted or moved around.
+        # The index is marked as stale whenever a version of this file is created,
+        # committed or deleted, also through another wrapper or file handle.
         index = self._version_cache.get(_TIMESTAMP_INDEX)
-        if index is None:
+        if index is None or index.stale:
             index = self._version_cache[_TIMESTAMP_INDEX] = TimestampIndex(self.f)
         version = index.lookup(timestamp, exact=exact)
         return self._committed_version_group(version)
