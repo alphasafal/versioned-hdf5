@@ -33,6 +33,8 @@ class TimeDatetimeAccess(Benchmark):
             _ = self.vfile[self.dt]["data"][:]
 
     def time_version_by_distinct_datetimes(self):
-        # As-of reads at many different times, e.g. in a backtest
+        # As-of reads at many different times, e.g. in a backtest.
+        # vfile[dt] caches its result, and asv calls this method repeatedly after a
+        # single setup(); call get_version_by_timestamp() to time a lookup every time.
         for dt in self.dts:
-            _ = self.vfile[dt]["data"][:]
+            _ = self.vfile.get_version_by_timestamp(dt)["data"][:]
